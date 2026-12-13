@@ -32,6 +32,7 @@ import os
 import pickle
 import socket
 import threading
+import traceback
 from contextlib import contextmanager
 from copy import deepcopy
 from types import MethodType
@@ -81,6 +82,15 @@ def _repeat_interleave(value: Union[torch.Tensor, np.ndarray], repeats: int) -> 
         return value.repeat_interleave(repeats, dim=0)
     else:
         return np.repeat(value, repeats, axis=0)
+
+
+def _initialize_vllm_engine(**kwargs):
+    try:
+        return LLM(**kwargs)
+    except torch._dynamo.exc.BackendCompilerFailed:
+        # PyTorch 2.6's compiler exception cannot be unpickled by Ray. Keep the
+        # original traceback in a plain exception so the driver sees the cause.
+        raise RuntimeError(f"vLLM compilation failed:\n{traceback.format_exc()}") from None
 
 
 class vLLMRollout(BaseRollout):
@@ -172,7 +182,7 @@ class vLLMRollout(BaseRollout):
             else:
                 patch_vllm_v1_sampler_logprobs_with_temperature()
 
-        self.inference_engine = LLM(
+        self.inference_engine = _initialize_vllm_engine(
             model=model_path,
             enable_sleep_mode=config.free_cache_engine,
             tensor_parallel_size=tensor_parallel_size,
@@ -338,11 +348,21 @@ class vLLMRollout(BaseRollout):
 
         # users can customize different sampling_params at different run
         # print(f"[DEBUG vllm_rollout] kwargs passed to update_sampling_params: {kwargs}")
+        request_seeds = kwargs.pop("request_seeds", None)
         with self.update_sampling_params(**kwargs):
             # print(f"[DEBUG vllm_rollout] sampling_params.stop_token_ids={self.sampling_params.stop_token_ids}  max_tokens={self.sampling_params.max_tokens}  n={self.sampling_params.n}")
+            sampling_params = self.sampling_params
+            if request_seeds is not None:
+                import copy
+
+                if len(request_seeds) != len(vllm_inputs) or self.sampling_params.n != 1:
+                    raise ValueError("Request seeds require one unique seed per input and n=1")
+                sampling_params = [copy.deepcopy(self.sampling_params) for _ in request_seeds]
+                for params, seed in zip(sampling_params, request_seeds):
+                    params.seed = int(seed)
             outputs = self.inference_engine.generate(
                 prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                sampling_params=self.sampling_params,
+                sampling_params=sampling_params,
                 lora_request=lora_requests,
                 use_tqdm=False,
             )
@@ -352,9 +372,11 @@ class vLLMRollout(BaseRollout):
 
             response = []
             rollout_log_probs = []
+            sampled_token_counts = []
             for output in outputs:
                 for sample_id in range(len(output.outputs)):
                     response_ids = output.outputs[sample_id].token_ids
+                    sampled_token_counts.append(len(response_ids))
                     # finish_reason = output.outputs[sample_id].finish_reason
                     # stop_reason = output.outputs[sample_id].stop_reason
                     # print(f"[DEBUG vllm_rollout] finish_reason={finish_reason!r} stop_reason={stop_reason!r} last_3_tokens={list(response_ids[-3:]) if response_ids else []}")
@@ -382,6 +404,7 @@ class vLLMRollout(BaseRollout):
                 for key in list(non_tensor_batch.keys()):
                     non_tensor_batch[key] = _repeat_interleave(non_tensor_batch[key], self.sampling_params.n)
 
+            non_tensor_batch["sampled_token_count"] = np.asarray(sampled_token_counts, dtype=np.int64)
             seq = torch.cat([idx, response], dim=-1)
 
         response_length = response.size(1)

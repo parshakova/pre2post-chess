@@ -228,6 +228,8 @@ def compute_score_batch(data_sources, solution_strs, ground_truths, extra_infos)
 
         # Extract all my_moves from the multiturn trajectory
         extracted_moves = _extract_all_my_moves(solution_str)
+        fen = (extra_info.get('FEN') or extra_info.get('fen', '')) if isinstance(extra_info, dict) else ''
+        side = 'black' if len(fen.split()) > 1 and fen.split()[1] == 'b' else 'white'
 
         if not extracted_moves:
             no_move_extracted_count += 1
@@ -248,7 +250,7 @@ def compute_score_batch(data_sources, solution_strs, ground_truths, extra_infos)
                     no_move_extracted_count += 1
                 else:
                     try:
-                        uci = lan_to_uci(move)
+                        uci = lan_to_uci(move, side_to_move=side)
                     except ValueError:
                         uci = move  # keep as-is if conversion fails
                     extracted_ucis.append(uci)

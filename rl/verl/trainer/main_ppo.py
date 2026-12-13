@@ -33,6 +33,10 @@ def main(config):
 
 # Define a function to run the PPO-like training process
 def run_ppo(config) -> None:
+    if config.get("gradient_study", {}).get("seed") is not None:
+        from gradient_study.seeding import seed_all
+
+        seed_all(int(config.gradient_study.seed))
     # Check if Ray is not initialized
     if not ray.is_initialized():
         # Initialize Ray with a local cluster configuration
@@ -40,6 +44,8 @@ def run_ppo(config) -> None:
         # NCCL debug level, VLLM logging level, and allow runtime LoRA updating
         # `num_cpus` specifies the number of CPU cores Ray can use, obtained from the configuration
         ray.init(
+            address=config.ray_init.get("address"),
+            _temp_dir=config.ray_init.get("temp_dir"),
             runtime_env={
                 "env_vars": {
                     "TOKENIZERS_PARALLELISM": "true",
@@ -49,6 +55,7 @@ def run_ppo(config) -> None:
                 }
             },
             num_cpus=config.ray_init.num_cpus,
+            object_store_memory=config.ray_init.get("object_store_memory"),
         )
 
     # Create a remote instance of the TaskRunner class, and
@@ -73,6 +80,10 @@ def run_ppo(config) -> None:
 @ray.remote(num_cpus=1)  # please make sure main_task is not scheduled on head
 class TaskRunner:
     def run(self, config):
+        if config.get("gradient_study", {}).get("seed") is not None:
+            from gradient_study.seeding import seed_all
+
+            seed_all(int(config.gradient_study.seed))
         # Print the initial configuration. `resolve=True` will evaluate symbolic values.
         from pprint import pprint
 

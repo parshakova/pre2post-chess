@@ -39,6 +39,7 @@ data, and quick-start commands. Start here:
 | [`data_preprocessing/`](data_preprocessing/README.md) | Download / decontaminate / tokenize human games and puzzles. |
 | [`cot_analysis/`](cot_analysis/README.md) | Analyze and score the generated chain-of-thought reasoning. |
 | [`policy_evolution/`](policy_evolution/README.md) | Measure how the policy evolves across pretraining → SFT → RL. |
+| [`rl/gradient_study/`](rl/gradient_study/README.md) | Compare AdamW/Muon in 20M GRPO with a three-seed LR sweep, gradient diagnostics, Q-Q plots, and four-GPU gpuxl bundles. |
 | [`download/`](download/) | Fetch released HF checkpoints. |
 | [`llm_tokens/`](llm_tokens/) | Chess tokenizer / token utilities. |
 | [`results/`](results/) | Output location for runs and evaluations. |

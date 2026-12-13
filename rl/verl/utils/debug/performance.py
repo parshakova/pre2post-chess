@@ -28,6 +28,8 @@ from verl.utils.logger import DecoratorLoggerBase
 
 def _get_current_mem_info(unit: str = "GB", precision: int = 2) -> Tuple[str]:
     """Get current memory usage."""
+    if not hasattr(get_torch_device(), "memory_allocated"):
+        return "0", "0", "0", "0"
     assert unit in ["GB", "MB", "KB"]
     divisor = 1024**3 if unit == "GB" else 1024**2 if unit == "MB" else 1024
     mem_allocated = get_torch_device().memory_allocated()

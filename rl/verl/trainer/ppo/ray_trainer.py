@@ -954,6 +954,7 @@ class RayPPOTrainer:
         sample_outputs = []
         sample_scores = []
         sample_turns = []
+        sample_puzzle_keys, sample_sft_clean = [], []
 
         for test_data in self.val_dataloader:
             test_batch = DataProto.from_single_dict(test_data)
@@ -1002,6 +1003,10 @@ class RayPPOTrainer:
                 "recompute_log_prob": False,
                 "do_sample": self.config.actor_rollout_ref.rollout.val_kwargs.do_sample,
                 "validate": True,
+                "sampling_stream": "validation",
+                "sampling_seed": 100003,
+                "sampling_step": self.global_steps,
+                "sampling_index_offset": len(sample_inputs) - len(input_texts),
             }
 
             # pad to be divisible by dp_size
@@ -1049,6 +1054,10 @@ class RayPPOTrainer:
             reward_tensor = result["reward_tensor"]
             scores = reward_tensor.sum(-1).cpu().tolist()
             sample_scores.extend(scores)
+            for i, text in enumerate(input_texts):
+                info = test_batch.non_tensor_batch.get("extra_info", [{}] * len(scores))[i]
+                sample_puzzle_keys.append(str(info.get("PuzzleId", text)))
+                sample_sft_clean.append(not bool(info.get("sft_overlap", False)))
             
             if DEBUG:
                 print("{EVAL_REWARD:", scores[0], "}")
@@ -1108,6 +1117,16 @@ class RayPPOTrainer:
 
         if DEBUG:
             print("{EVAL_END: Validation completed}")
+        if self.config.get("gradient_study", {}).get("seed") is not None:
+            from gradient_study.runtime import evaluation_summary
+
+            metric_dict.update(evaluation_summary(data_sources, sample_puzzle_keys, sample_scores))
+            if not all(sample_sft_clean) and any(sample_sft_clean):
+                keep = np.asarray(sample_sft_clean, dtype=bool)
+                clean_metrics = evaluation_summary(data_sources[keep], np.asarray(sample_puzzle_keys)[keep],
+                                                   np.asarray(sample_scores)[keep])
+                metric_dict.update({key.replace("evaluation/", "evaluation_sft_clean/", 1): value
+                                    for key, value in clean_metrics.items()})
         return metric_dict
 
     def init_workers(self):
@@ -1413,6 +1432,9 @@ class RayPPOTrainer:
             assert val_metrics, f"{val_metrics=}"
             pprint(f"Initial validation metrics: {val_metrics}")
             logger.log(data=val_metrics, step=self.global_steps)
+            from gradient_study.runtime import write_metrics
+
+            write_metrics(self.config.trainer.get("metrics_path"), self.global_steps, val_metrics)
             if self.config.trainer.get("val_only", False):
                 return
 
@@ -1475,6 +1497,7 @@ class RayPPOTrainer:
                     batch_keys=batch_keys_to_pop,
                     non_tensor_batch_keys=non_tensor_batch_keys_to_pop,
                 )
+                gen_batch.meta_info.update(sampling_step=self.global_steps, sampling_stream="train")
 
                 if repeat_sampling_sglang_grpo:
                     uids_for_prompts = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
@@ -1892,8 +1915,33 @@ class RayPPOTrainer:
                     # implement critic warmup
                     if self.config.trainer.critic_warmup <= self.global_steps:
                         # update actor
+                        batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
+                        batch.meta_info["global_step"] = self.global_steps
+                        batch.meta_info["last_step"] = is_last_step
+                        if self.config.actor_rollout_ref.actor.get("gradient_diagnostics", {}).get("enable", False):
+                            from gradient_study.diagnostics import group_statistics
+
+                            stats = group_statistics(
+                                batch.batch["token_level_scores"].sum(-1).cpu().numpy(),
+                                int(self.config.actor_rollout_ref.rollout.n), batch.non_tensor_batch["uid"],
+                            )
+                            stats["generated_tokens"] = int(batch.batch["response_mask"].sum().item())
+                            stats["retained_model_tokens"] = stats["generated_tokens"]
+                            if "sampled_model_token_count" in batch.non_tensor_batch:
+                                stats["generated_tokens"] = int(batch.non_tensor_batch["sampled_model_token_count"].sum())
+                            stats["response_token_limit"] = int(self.config.data.max_response_length)
+                            lengths = batch.batch["response_mask"].sum(-1).float()
+                            stats["mean_model_tokens"] = float(lengths.mean().item())
+                            stats["model_token_limit_fraction"] = float(
+                                (lengths >= self.config.data.max_response_length).float().mean().item())
+                            if "generation_stop_reason" in batch.non_tensor_batch:
+                                reasons, counts = np.unique(batch.non_tensor_batch["generation_stop_reason"], return_counts=True)
+                                stats["stop_reasons"] = dict(zip(reasons.tolist(), counts.tolist()))
+                            batch.meta_info["gradient_metadata"] = stats
+                            metrics["gradient_study/generated_tokens"] = stats["generated_tokens"]
+                            metrics["gradient_study/retained_model_tokens"] = stats["retained_model_tokens"]
+                            metrics["gradient_study/mixed_group_fraction"] = stats["mixed_group_fraction"]
                         with marked_timer("update_actor", timing_raw, color="red"):
-                            batch.meta_info["multi_turn"] = self.config.actor_rollout_ref.rollout.multi_turn.enable
                             actor_output = self.actor_rollout_wg.update_actor(batch)
                         actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
                         metrics.update(actor_output_metrics)
@@ -2088,8 +2136,11 @@ class RayPPOTrainer:
                         max_steps_duration=self.max_steps_duration,
                         redundant_time=self.config.trainer.esi_redundant_time,
                     )
+                    stop_path = self.config.trainer.get("stop_file")
+                    stop_requested = bool(stop_path and os.path.isfile(stop_path))
                     if self.config.trainer.save_freq > 0 and (
                         is_last_step
+                        or stop_requested
                         or self.global_steps % self.config.trainer.save_freq == 0
                         or esi_close_to_expiration
                     ):
@@ -2116,6 +2167,9 @@ class RayPPOTrainer:
 
                 # TODO: make a canonical logger that supports various backend
                 logger.log(data=metrics, step=self.global_steps)
+                from gradient_study.runtime import write_metrics
+
+                write_metrics(self.config.trainer.get("metrics_path"), self.global_steps, metrics)
 
                 progress_bar.update(1)
                 self.global_steps += 1
@@ -2131,7 +2185,7 @@ class RayPPOTrainer:
                     if self.use_rm:
                         self.rm_wg.stop_profile()
 
-                if is_last_step:
+                if is_last_step or stop_requested:
                     pprint(f"Final validation metrics: {last_val_metrics}")
                     progress_bar.close()
                     return

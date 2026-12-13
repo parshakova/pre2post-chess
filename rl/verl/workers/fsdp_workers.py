@@ -105,7 +105,7 @@ def _extract_response_tokens(row: torch.Tensor, eos_id: int, pad_id: int) -> lis
 
 
 def _extract_response_tokens_and_logprobs(
-    row: torch.Tensor, logprob_row, eos_id: int, pad_id: int
+    row: torch.Tensor, logprob_row, eos_id: int, pad_id: int, sampled_token_count: int | None = None
 ) -> tuple[list[int], list[float] | None, int]:
     """_extract_response_tokens, carrying each kept token's rollout log-prob along with it.
 
@@ -114,10 +114,23 @@ def _extract_response_tokens_and_logprobs(
     token the model generated itself (e.g. <bos> when pad_id == bos_id) also ends it there: splicing it out
     would leave the following tokens scored in a different context than they were sampled in. Returns how
     many responses were cut this way (vLLMRollout pads rollout_log_probs with -1, so a real log-prob at that
-    position means the model sampled the token).
+    position means the model sampled the token). When the backend supplies an exact sampled length,
+    retain a generated pad-id token as a terminal policy action, including its log-prob. Actual tensor
+    padding lies beyond that length. This also handles a response whose first sampled token is pad/EOS.
+    Without exact lengths, preserve the legacy parser for older rollout backends.
     """
     lps = logprob_row.tolist() if logprob_row is not None else None
     tokens, logprobs, n_dropped = [], ([] if lps is not None else None), 0
+    if sampled_token_count is not None:
+        if not 0 < sampled_token_count <= row.numel():
+            raise ValueError(f"Invalid sampled_token_count={sampled_token_count} for response width {row.numel()}")
+        for k, t in enumerate(row.tolist()[:sampled_token_count]):
+            tokens.append(t)
+            if lps is not None:
+                logprobs.append(lps[k])
+            if t == eos_id or t == pad_id:
+                return tokens, logprobs, int(t == pad_id and t != eos_id)
+        return tokens, logprobs, 0
     for k, t in enumerate(row.tolist()):
         if t == pad_id or t == 0: # patch
             if lps is not None and lps[k] != -1.0:
@@ -129,6 +142,12 @@ def _extract_response_tokens_and_logprobs(
         if t == eos_id:
             break
     return tokens, logprobs, n_dropped
+
+
+def _response_mask_from_lengths(states, length: int, device, dtype) -> torch.Tensor:
+    """Mask by sequence position: a sampled pad-id token is still a real policy action."""
+    lengths = torch.tensor([len(s.response_tokens) for s in states], device=device)
+    return (torch.arange(length, device=device)[None, :] < lengths[:, None]).to(dtype)
 
 
 def _head(logprobs: list[float] | None, n: int) -> list[float] | None:
@@ -342,6 +361,10 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         Worker.__init__(self)
 
         self.config = config
+        if config.rollout.get("deterministic_requests", False):
+            from gradient_study.seeding import seed_all
+
+            seed_all(int(config.rollout.get("seed", 0)))
         import torch.distributed
 
         if not torch.distributed.is_initialized():
@@ -652,13 +675,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if role == "actor" and optim_config is not None:
             from verl.utils.torch_functional import get_constant_schedule_with_warmup, get_cosine_schedule_with_warmup
 
-            actor_optimizer = optim.AdamW(
-                actor_module_fsdp.parameters(),
-                lr=optim_config.lr,
-                betas=optim_config.get("betas", (0.9, 0.999)),
-                weight_decay=optim_config.get("weight_decay", 1e-2),
-                eps=optim_config.get("eps", 1e-8),
-            )
+            from gradient_study.optimizers import build_optimizer
+
+            actor_optimizer = build_optimizer(actor_module_fsdp, optim_config)
 
             total_steps = optim_config.get("total_training_steps", 0)
             num_warmup_steps = int(optim_config.get("lr_warmup_steps", -1))
@@ -867,7 +886,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
 
         if self._is_ref:
-            local_path = copy_to_local(self.config.model.path, use_shm=use_shm)
+            local_path = copy_to_local(self.config.ref.get("model_path") or self.config.model.path, use_shm=use_shm)
             self.ref_module_fsdp = self._build_model_optimizer(
                 model_path=local_path,
                 fsdp_config=self.config.ref.fsdp_config,
@@ -937,7 +956,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             lr = self.actor_lr_scheduler.get_last_lr()[0]
             metrics["actor/lr"] = lr
-            self.actor_lr_scheduler.step()
+            if not self.config.actor.get("gradient_diagnostics", {}).get("mode") == "probe":
+                self.actor_lr_scheduler.step()
 
             # TODO: here, we should return all metrics
             output = DataProto(meta_info={"metrics": metrics})
@@ -1088,6 +1108,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 _SampleState(ids, env_replies=raw_env_replies[i] if raw_env_replies is not None else None)
                 for i, ids in enumerate(prompt_ids_list)
             ]
+            for index, state in enumerate(states):
+                state.request_index = index + int(prompts.meta_info.get("sampling_index_offset", 0))
+                state.sampled_token_count = 0
 
             # Sort by number of env replies descending so samples with similar
             # trajectory lengths are batched together.  Samples that need more
@@ -1138,6 +1161,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                         "max_tokens": max(round_tokens, 1),
                         "n": 1,  # batch already expanded above; prevent vLLM from re-expanding
                     }
+                    if self.config.rollout.get("deterministic_requests", False):
+                        from gradient_study.seeding import request_seed
+
+                        seg_kwargs["request_seeds"] = [request_seed(
+                            int(prompts.meta_info.get("sampling_seed", self.config.rollout.get("seed", 0))),
+                            prompts.meta_info.get("sampling_stream", "train"),
+                            int(prompts.meta_info.get("sampling_step", 0)), s.request_index, s.n_env_calls,
+                        ) for s in active_states]
                     # print(f"[DEBUG multi-turn] round seg_kwargs={seg_kwargs}  active={len(active_idx)} samples")
 
                     out = self.rollout.generate_sequences(prompts=dp_active, **seg_kwargs)
@@ -1147,9 +1178,13 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     # Process each active sample's output
                     for j, i in enumerate(active_idx):
                         state = states[i]
+                        if "sampled_token_count" in out.non_tensor_batch:
+                            state.sampled_token_count += int(out.non_tensor_batch["sampled_token_count"][j])
                         raw_row = out.batch["responses"][j]
                         tokens, logprobs, n_drop = _extract_response_tokens_and_logprobs(
-                            raw_row, None if out_logprobs is None else out_logprobs[j], eos_id=eos_id, pad_id=pad_id
+                            raw_row, None if out_logprobs is None else out_logprobs[j], eos_id=eos_id, pad_id=pad_id,
+                            sampled_token_count=(int(out.non_tensor_batch["sampled_token_count"][j])
+                                                 if "sampled_token_count" in out.non_tensor_batch else None),
                         )
                         n_dropped_generated += n_drop
                         # print(f"[DEBUG multi-turn] tokens={tokens}")
@@ -1221,7 +1256,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             log_gpu_memory_usage("After rollout generation", logger=logger)
             if n_dropped_generated:
-                print(f"[warning multi-turn] ended {n_dropped_generated} turns at a generated pad-id token")
+                print(f"[warning multi-turn] ended {n_dropped_generated} turns after retaining a generated pad-id token")
             n_ctx_limited = sum(1 for s in states if not s.finished and len(s.ctx) >= max_ctx_len)
             if n_ctx_limited:
                 print(f"[warning multi-turn] {n_ctx_limited} samples stopped at vLLM max_model_len={max_ctx_len}")
@@ -1252,7 +1287,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
 
             responses   = _right_pad([s.response_tokens for s in states], pad_id, resp_len, device)
             policy_mask = _right_pad([s.policy_mask      for s in states], 0,      resp_len, device)
-            response_mask = (responses != pad_id).to(prompts.batch["attention_mask"].dtype)
+            response_mask = _response_mask_from_lengths(states, resp_len, device, prompts.batch["attention_mask"].dtype)
             policy_mask   = policy_mask.to(prompts.batch["attention_mask"].dtype)
 
             assert not (policy_mask & ~response_mask).any(), \
@@ -1320,7 +1355,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 batch["rollout_log_probs"] = _rollout_log_probs_tensor(states, policy_mask, resp_len, device)
             non_tensor = dict(prompts.non_tensor_batch)
             non_tensor["n_env_calls"] = np.array([s.n_env_calls for s in states], dtype=np.int32)
+            non_tensor["sampled_model_token_count"] = np.array([s.sampled_token_count for s in states], dtype=np.int64)
             non_tensor["max_env_calls_used"] = np.array([max_env_calls] * len(states), dtype=np.int32)
+            non_tensor["generation_stop_reason"] = np.array([
+                "context_limit" if len(s.ctx) >= max_ctx_len else
+                "model_token_limit" if s.n_model_tokens >= max_model_tokens else
+                "environment_call_limit" if s.n_env_calls >= max_env_calls else "finished"
+                for s in states
+            ], dtype=object)
             non_tensor["env_replies_used"] = np.array([s.env_replies_used for s in states], dtype=object)
             non_tensor["prompt_token_count"] = np.array([s.prompt_token_count for s in states], dtype=np.int32)
             non_tensor["model_token_count"] = np.array([s.n_model_tokens for s in states], dtype=np.int32)
@@ -2030,6 +2072,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def save_checkpoint(self, local_path, hdfs_path=None, global_step=0, max_ckpt_to_keep=None):
         from verl.utils.logger import log_with_rank
+
+        if self._is_actor and self.actor.gradient_recorder is not None:
+            self.actor.gradient_recorder.flush()
 
         # only support save and load ckpt for actor
         assert self._is_actor

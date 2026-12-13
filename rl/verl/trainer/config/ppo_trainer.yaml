@@ -157,6 +157,30 @@ actor_rollout_ref:
   # actor configs
   actor:
 
+    # Optional pre-clipping gradient measurements and frozen probes.
+    gradient_diagnostics:
+
+      # Enable collection for one independent GPU worker.
+      enable: false
+
+      # Collection mode: train or probe.
+      mode: train
+
+      # Output directory for this attempt.
+      directory: null
+
+      # Number of fixed sampled parameter coordinates.
+      coordinates: 4096
+
+      # Private coordinate-selection seed.
+      seed: 1701
+
+      # Flush interval in gradient batches.
+      flush_every: 32
+
+      # Initial frozen batches with separate reward and KL measurements.
+      component_batches: 0
+
     # fsdp, fsdp2 or megatron. fsdp backend used here.
     strategy: fsdp
 
@@ -267,6 +291,21 @@ actor_rollout_ref:
     # optimizer configs
     optim:
 
+      # Optimizer implementation: adamw or muon.
+      name: adamw
+
+      # Auxiliary AdamW learning rate for Muon.
+      aux_lr: 1e-5
+
+      # Muon momentum coefficient.
+      momentum: 0.95
+
+      # Enable Muon Nesterov momentum.
+      nesterov: true
+
+      # Number of Muon Newton-Schulz iterations, using Polar Express coefficients.
+      ns_steps: 5
+
       # Learning rate
       lr: 1e-6
 
@@ -293,6 +332,9 @@ actor_rollout_ref:
 
     # configs for FSDP
     fsdp_config:
+
+      # Preserve original parameter shapes for matrix optimizers and diagnostics.
+      use_orig_params: false
 
       # policy for wrapping the model
       wrap_policy:
@@ -334,6 +376,9 @@ actor_rollout_ref:
   # Reference model config.
   # Reference model will be enabled when actor.use_kl_loss or/and algorithm.use_kl_in_reward is/are True.
   ref:
+
+    # Optional fixed reference checkpoint; null uses the actor's initial path.
+    model_path: null
 
     # actor_rollout_ref.ref: FSDP config same as actor. For models larger than 7B, it’s recommended to turn on offload for ref by default
     strategy: ${actor_rollout_ref.actor.strategy}
@@ -397,6 +442,12 @@ actor_rollout_ref:
 
   # Rollout model config.
   rollout:
+
+    # Supply an independent seed for each multi-turn generation request.
+    deterministic_requests: false
+
+    # Base sampling seed.
+    seed: 0
 
     # actor_rollout_ref.rollout.name: hf/vllm/sglang.
     name: vllm
@@ -933,6 +984,12 @@ algorithm:
 # config for the trainer
 trainer:
 
+  # Optional append-only JSONL metrics file.
+  metrics_path: null
+
+  # Stop after the current update when this file exists.
+  stop_file: null
+
   # Whether to balance batch sizes across distributed workers
   balance_batch: True
 
@@ -1063,5 +1120,20 @@ ray_init:
   # Number of CPUs for Ray. Use a fixed number instead of null when using SLURM.
   num_cpus: null
 
+  # Use local to isolate each independent trial's Ray instance.
+  address: null
+
+  # Optional per-trial Ray temporary directory.
+  temp_dir: null
+
+  # Optional byte limit; independent trials must not each reserve host-sized stores.
+  object_store_memory: null
+
   # Path to save Ray timeline JSON for performance profiling
   timeline_json_file: null
+
+# Seed controls for the optional optimizer study.
+gradient_study:
+
+  # Null preserves the repository's original seed behavior.
+  seed: null

@@ -56,6 +56,14 @@ class DataParallelPPOActor(BasePPOActor):
         super().__init__(config)
         self.actor_module = actor_module
         self.actor_optimizer = actor_optimizer
+        self.gradient_recorder = None
+        diagnostics = self.config.get("gradient_diagnostics", {})
+        if actor_optimizer is not None and diagnostics.get("enable", False):
+            from gradient_study.diagnostics import GradientRecorder
+
+            if torch.distributed.get_world_size() != 1:
+                raise ValueError("Gradient study requires one GPU per trial")
+            self.gradient_recorder = GradientRecorder(actor_module, diagnostics)
 
         self.use_remove_padding = self.config.get("use_remove_padding", False)
         if torch.distributed.get_rank() == 0:
@@ -99,6 +107,9 @@ class DataParallelPPOActor(BasePPOActor):
             log_probs: # (bs, response_len)
         """
         response_length = micro_batch["responses"].size(-1)
+        # Frozen probes use the non-inplace loss for reproducible diagnostics.
+        probe = self.gradient_recorder is not None and self.gradient_recorder.config.get("mode") == "probe"
+        inplace_backward = not (probe or calculate_entropy or calculate_self_certainty)
         multi_modal_inputs = {}
         if "multi_modal_inputs" in micro_batch.keys():
             if "image_bound" in micro_batch["multi_modal_inputs"][0]:  # minicpm-o logic
@@ -197,9 +208,6 @@ class DataParallelPPOActor(BasePPOActor):
                     logits_rmpad.div_(temperature)
 
                     # if use_sp: ((total_nnz / sp) + pad) ; if not use_sp: (batch, seqlen)
-                    inplace_backward = True
-                    if calculate_entropy or calculate_self_certainty:
-                        inplace_backward = False
                     log_probs = logprobs_from_logits(
                         logits=logits_rmpad,
                         labels=input_ids_rmpad_rolled,
@@ -302,7 +310,8 @@ class DataParallelPPOActor(BasePPOActor):
 
                     logits.div_(temperature)
                     logits = logits[:, -response_length - 1 : -1, :]  # (bsz, response_length, vocab_size)
-                    log_probs = logprobs_from_logits(logits, micro_batch["responses"])
+                    log_probs = logprobs_from_logits(logits, micro_batch["responses"],
+                                                     inplace_backward=inplace_backward)
                     if calculate_entropy:
                         if not self.config.entropy_checkpointing:
                             entropy = verl_F.entropy_from_logits(logits)  # (bsz, response_length)
@@ -319,6 +328,15 @@ class DataParallelPPOActor(BasePPOActor):
     def _optimizer_step(self):
         assert self.config.grad_clip is not None
 
+        recorder = self.gradient_recorder
+        if recorder is not None:
+            recorder.capture(self._diagnostic_step, self._diagnostic_metadata, self._diagnostic_components)
+            if recorder.config.get("mode") == "probe":
+                grad_norm = torch.stack([p.grad.float().norm() for p in self.actor_module.parameters()
+                                         if p.grad is not None]).norm()
+                recorder.finish(clipped=False)
+                return grad_norm
+
         if isinstance(self.actor_module, FSDP):
             grad_norm = self.actor_module.clip_grad_norm_(max_norm=self.config.grad_clip)
         elif isinstance(self.actor_module, FSDPModule):
@@ -332,6 +350,9 @@ class DataParallelPPOActor(BasePPOActor):
             self.actor_optimizer.zero_grad()
         else:
             self.actor_optimizer.step()
+        if recorder is not None:
+            recorder.finish(clipped=bool(grad_norm > self.config.grad_clip),
+                            skipped=not bool(torch.isfinite(grad_norm)))
         return grad_norm
 
     @GPUMemoryLogger(role="dp actor", logger=logger)
@@ -436,6 +457,15 @@ class DataParallelPPOActor(BasePPOActor):
     def update_policy(self, data: DataProto):
         # make sure we are in training mode
         self.actor_module.train()
+        last_step = data.meta_info.get("last_step", False)
+        if self.gradient_recorder is not None:
+            if (self.config.ppo_epochs != 1 or self.config.use_dynamic_bsz
+                    or data.batch.batch_size[0] != self.config.ppo_mini_batch_size
+                    or self.config.ppo_micro_batch_size_per_gpu != self.config.ppo_mini_batch_size):
+                raise ValueError("Gradient study requires one complete batch, no accumulation, and one epoch")
+            self._diagnostic_step = int(data.meta_info["global_step"])
+            self._diagnostic_metadata = data.meta_info.get("gradient_metadata", {})
+            self._diagnostic_components = None
 
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
 
@@ -591,7 +621,46 @@ class DataParallelPPOActor(BasePPOActor):
                         loss = policy_loss * (len(data) / self.config.ppo_mini_batch_size)
                     else:
                         loss = policy_loss / self.gradient_accumulation
+                    split_components = (self.gradient_recorder is not None
+                        and self.gradient_recorder.config.get("mode") == "probe"
+                        and self._diagnostic_step <= int(self.gradient_recorder.config.get("component_batches", 0)))
                     loss.backward()
+                    if split_components:
+                        if entropy_coeff != 0:
+                            raise ValueError("Component probes require zero entropy regularization")
+                        params = [p for _, p in self.gradient_recorder.params]
+                        total_grads = [None if p.grad is None else p.grad.detach().clone() for p in params]
+                        self._diagnostic_components = {}
+                        # FSDP does not support torch.autograd.grad reliably. Use
+                        # fresh forwards/backwards, then restore the exact combined
+                        # gradient that the real training path produced above.
+                        for component in ("reward", "kl"):
+                            self.actor_optimizer.zero_grad(set_to_none=True)
+                            if component == "kl" and not self.config.use_kl_loss:
+                                component_grads = [None] * len(params)
+                            else:
+                                _, component_log_prob, _ = self._forward_micro_batch(
+                                    micro_batch=data, temperature=temperature)
+                                if component == "reward":
+                                    if loss_mode != "vanilla":
+                                        raise ValueError("Component probes currently require vanilla GRPO")
+                                    component_loss = compute_policy_loss(
+                                        old_log_prob=old_log_prob, log_prob=component_log_prob,
+                                        advantages=advantages, response_mask=response_mask,
+                                        cliprange=clip_ratio, cliprange_low=clip_ratio_low,
+                                        cliprange_high=clip_ratio_high, clip_ratio_c=clip_ratio_c,
+                                        loss_agg_mode=loss_agg_mode)[0]
+                                else:
+                                    component_kl = kl_penalty(component_log_prob, ref_log_prob,
+                                                              kl_penalty=self.config.kl_loss_type)
+                                    component_loss = agg_loss(component_kl, response_mask,
+                                                              loss_agg_mode) * self.config.kl_loss_coef
+                                component_loss.backward()
+                                component_grads = [p.grad for p in params]
+                            self._diagnostic_components[f"{component}_coordinates"] = (
+                                self.gradient_recorder.sample_component(component_grads))
+                        for p, grad in zip(params, total_grads):
+                            p.grad = grad
 
                     micro_batch_metrics.update(
                         {
@@ -607,4 +676,6 @@ class DataParallelPPOActor(BasePPOActor):
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()
+        if self.gradient_recorder is not None and last_step:
+            self.gradient_recorder.flush()
         return metrics
