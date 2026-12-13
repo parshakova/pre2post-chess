@@ -1,0 +1,104 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.85in]{geometry}
+\usepackage{times,amsmath,amssymb,bm}
+\usepackage[hidelinks]{hyperref}
+\pagestyle{empty}
+\newcommand{\vg}{\bm{g}}
+\newcommand{\vm}{\bm{m}}
+\newcommand{\vw}{\bm{w}}
+\newcommand{\ve}{\bm{e}}
+\newcommand{\mSigma}{\bm{\Sigma}}
+\newcommand{\mR}{\mathbf{R}}
+\newcommand{\mC}{\mathbf{C}}
+\newcommand{\Normal}{\mathcal{N}}
+\newcommand{\KL}{\operatorname{KL}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\argmin}{\operatorname*{arg\,min}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlength{\abovedisplayskip}{5pt}
+\setlength{\belowdisplayskip}{5pt}
+
+\begin{document}
+\begin{center}
+    {\large\bfseries Robust whitened momentum}
+\end{center}
+\vspace{-5pt}
+
+\paragraph{A robust observation model.}
+Suppose we observe a stochastic gradient $\vg_t\in\mathbb R^d$ and have estimates
+$(\hat\vm_{t-1},\hat\mSigma_{t-1})$ from past gradients. As the iterates $\vw_t$
+change, we assume that the gradient distribution changes slowly, while allowing
+individual observations to have unusually large deviations. Replace the normal
+likelihood by the scale mixture
+\begin{equation}
+ \vg_t\mid\lambda_t,\vm,\mSigma\sim\Normal(\vm,\mSigma/\lambda_t),
+ \qquad \lambda_t\sim\operatorname{Gamma}(\nu/2,\nu/2),\qquad \nu>2,
+ \label{eq:robust-mixture}
+\end{equation}
+where Gamma uses shape and rate. Marginally $\vg_t\sim t_\nu(\vm,\mSigma)$;
+$\mSigma$ is a scale matrix, with covariance $\nu\mSigma/(\nu-2)$.
+Here $\nu$ controls robustness, and $\nu\to\infty$ recovers the Gaussian model.
+
+\paragraph{A regularized likelihood.}
+Retain the same Gaussian KL penalty on changes in the estimates. For
+$0<\beta<1$, consider
+\begin{equation}
+ \underset{\vm,\,\mSigma\succ0}{\mbox{minimize}}\; \left(
+ -\log t_\nu(\vg_t\mid\vm,\mSigma)
+ +\frac{\beta}{1-\beta}\,\KL\!\left(
+ \Normal(\hat\vm_{t-1},\hat\mSigma_{t-1})
+ \,\middle\|\,\Normal(\vm,\mSigma)\right) \right ).
+ \label{eq:robust-objective}
+\end{equation}
+The penalty smooths the location and scale; it is not a KL divergence between
+Student distributions. The Student likelihood removes normal conjugacy.
+We therefore use one expectation--maximization (EM) step per observation,
+initialized at the previous estimates, rather than claim an exact posterior recursion.
+
+\paragraph{Online estimates.}
+First compute the residual and its squared Mahalanobis distance using only past estimates:
+\begin{equation}
+ \ve_t=\vg_t-\hat\vm_{t-1},\qquad
+ \delta_t^2=\ve_t^\top\hat\mSigma_{t-1}^{-1}\ve_t,\qquad
+ q_t=\mathbb E[\lambda_t\mid\vg_t,\hat\vm_{t-1},\hat\mSigma_{t-1}]
+     =\frac{\nu+d}{\nu+\delta_t^2}.
+ \label{eq:robust-weight}
+\end{equation}
+The EM surrogate has observation term
+$\tfrac12\log|\mSigma|+\tfrac{q_t}{2}(\vg_t-\vm)^\top\mSigma^{-1}(\vg_t-\vm)$.
+Its joint minimizer with the penalty in~\eqref{eq:robust-objective} is
+\begin{equation}
+ a_t=\frac{q_t}{\frac{\beta}{1-\beta}+q_t},\qquad
+ \hat\vm_t=\hat\vm_{t-1}+a_t\ve_t,\qquad
+ \hat\mSigma_t'=\beta\hat\mSigma_{t-1}+\beta a_t\ve_t\ve_t^\top.
+ \label{eq:robust-updates}
+\end{equation}
+Thus $q_t=1$ gives $a_t=1-\beta$ and exactly recovers the Gaussian mean and
+covariance-target updates. The finite-$\nu$ weights may exceed one; they are not clipping probabilities.
+
+\paragraph{Structured approximation and whitening.}
+For an $m\times n$ gradient matrix, set $d=mn$ and retain the same structured
+scale family $\mathcal S$ as the Gaussian method, for example
+$\mSigma=\mC\otimes\mR$ with diagonal factors. Approximate the target by
+\begin{equation}
+ \hat\mSigma_t\approx\argmin_{\mSigma\in\mathcal S}
+ \bigl\{\log|\mSigma|+\tr(\mSigma^{-1}\hat\mSigma_t')\bigr\},
+ \qquad
+ \vw_{t+1}=\vw_t-\eta
+ \left(\frac{\nu}{\nu-2}\hat\mSigma_t\right)^{-1/2}\hat\vm_t.
+ \label{eq:robust-whitening}
+\end{equation}
+Use the same factor sweeps, damping and parameter blocks as the Gaussian baseline;
+the dense target need not be formed. Compare methods with matched initial covariance.
+
+\paragraph{Why it is robust.}
+For $\ve=\mSigma^{-1/2}(\vg-\vm)$ and $r=\|\ve\|$, the Gaussian location score
+is $\ve$, whereas the Student score is $(\nu+d)\ve/(\nu+r^2)$.
+Its norm is bounded and tends to zero as $r\to\infty$.
+Likewise, in~\eqref{eq:robust-updates}, $a_t\delta_t\to0$ and
+$\beta a_t\delta_t^2\to(1-\beta)(\nu+d)$: with the previous scale fixed,
+one arbitrarily large observation cannot arbitrarily move the mean or inflate
+the scale in whitened coordinates.
+
+\end{document}

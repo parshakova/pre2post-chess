@@ -1,0 +1,123 @@
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=0.72in]{geometry}
+\usepackage{times,amsmath,amssymb}
+\usepackage[hidelinks]{hyperref}
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\AtBeginDocument{\setlength{\abovedisplayskip}{5pt}\setlength{\belowdisplayskip}{5pt}}
+\newcommand{\E}{\mathbb E}
+\newcommand{\norm}[1]{\lVert#1\rVert}
+
+\begin{document}
+\begin{center}
+  {\large\bfseries Why GRPO divides by the reward standard deviation}
+\end{center}
+\vspace{-8pt}
+
+\textbf{Main idea.} Reward normalization is a prompt-dependent step size.
+In the model of Ge et al. (2026), a small reward standard deviation implies
+small local curvature, allowing a larger step.
+
+\textbf{1. What normalization does.}
+Fix a prompt. For $o\sim\pi_\theta$ with reward $r\in\{0,1\}$, maximize
+$p(\theta)=\E r$. Let $\sigma=\sqrt{p(1-p)}>0$ and
+$s=\nabla_\theta\log\pi_\theta(o)$. Define the difference of mean scores
+$\delta=\E[s\mid r=1]-\E[s\mid r=0]$. Since $\E s=0$, conditioning on $r$ gives
+\[
+ \underbrace{g=\nabla p=\E[(r-p)s]=\sigma^2\delta}_{\text{ordinary gradient}},
+ \qquad
+ \underbrace{g_{\rm GRPO}=\E\!\left[\frac{r-p}{\sigma}s\right]
+ =\sigma\delta=\frac{g}{\sigma}}_{\text{population GRPO}}.
+\]
+With base step size $\eta$, $\theta^+=\theta+\alpha g$, where $\alpha=\eta/\sigma$.
+The multiplier $1/\sigma$ is $2$ at $p=0.5$ and about $10$ at $p=0.01$ or
+$0.99$. Both gradients vanish as $\sigma\to0$ if $\delta$ is bounded.
+
+\textbf{2. Why low variance permits a larger step.}
+For two possible responses, take $p(\theta)=(1+e^{-\theta})^{-1}$. Then
+\[
+ p'=\sigma^2,\qquad p''=\sigma^2(1-2p),\qquad |p''|\le\sigma^2.
+\]
+Near $p=0$ or $1$, the slope and curvature are small. More generally,
+for the log-linear policy $\pi_\theta(o)\propto e^{x_o^\top\theta}$ with fixed
+features and one correct response $o^*$, let $X$ have rows $x_o^\top$ and
+$M=\norm{X}_2$ (spectral norm). Lemmas 3.1 and 3.3 give
+\[
+ \underbrace{\norm{\nabla^2p(\theta)}_2\le4M^2\sigma^2}_{\text{at the current point}},
+ \quad
+ \underbrace{\sup_{\norm{u}_2\le R}\norm{\nabla^2p(\theta+u)}_2\le L}_{\text{throughout a ball}},
+ \qquad R=\frac{\sigma}{M},\quad L=\frac52M^2\sigma.
+\]
+
+\textbf{3. Why $1/\sigma$, not $1/\sigma^2$?}
+A finite step needs a curvature bound along its entire path. If it stays in
+the ball and $\alpha L\le1$, Taylor's inequality gives
+\[
+ p(\theta+\alpha g)-p(\theta)\ge
+ \alpha(1-\tfrac12L\alpha)\norm{g}_2^2\ge\tfrac\alpha2\norm{g}_2^2.
+\]
+Here $\delta=x_{o^*}-\E[x_o\mid r=0]$, so $\norm{g}_2\le2M\sigma^2$. Thus
+\[
+ \begin{array}{rcll}
+ \text{Stay in the ball:} & \alpha\norm{g}_2\le R &\ \Longleftarrow\ &\ \alpha\le 1/(2M^2\sigma),\\[2pt]
+ \text{Control curvature:} & \alpha L\le1 &\ \Longleftrightarrow\ &\ \alpha\le 2/(5M^2\sigma).
+ \end{array}
+\]
+Both hold for
+\[
+ \boxed{\alpha=\frac{\eta}{\sigma},\qquad 0<\eta\le\frac{2}{5M^2}}
+ \quad\Longrightarrow\quad
+ p(\theta+\alpha g)-p(\theta)\ge\frac{\eta}{2\sigma}\norm{g}_2^2.
+\]
+This guarantee is $1/\sigma$ times the fixed-step bound $\tfrac\eta2\norm{g}_2^2$.
+In contrast, $\alpha=\eta/\sigma^2$ gives displacement $\eta\norm{\delta}_2$,
+which need not fit inside the shrinking ball. The scaling is sufficient, not unique.
+
+\textbf{4. Many prompts.}
+For $n$ prompts, $J=\frac1n\sum_i p_i$; GRPO uses $\frac1n\sum_i\nabla p_i/\sigma_i$,
+not necessarily parallel to $\nabla J$. With $X_iX_j^\top=0$ ($i\ne j$), updates
+do not interfere. The paper's criterion for a tighter $O(1/T)$ bound on the
+best iterate's expected squared gradient norm is a mean $\sigma_i$ below $3/8$ across
+prompts and iterations; it also treats controlled interference.
+On GSM8K-Hard: $85\%$ versus $78\%$ sample accuracy at step 300 (with/without normalization).
+
+\textbf{5. Finite groups.}
+With $K\ge2$ independent rollouts, let $f=K^{-1}\sum_j r_j$ and
+$\widehat\sigma=\sqrt{f(1-f)}$. Set $A_j=(r_j-f)/\widehat\sigma$ in mixed groups
+and zero otherwise. Grouping the scores by reward in
+$\widehat g=K^{-1}\sum_j A_js_j$ gives
+\[
+ \Pr(\widehat\sigma=0)=(1-p)^K+p^K,
+ \qquad \E[\widehat g\mid f]=\sqrt{f(1-f)}\,\delta.
+\]
+Thus $\E\widehat g=w_K(p)g$. Since $f(1-f)\ge(K-1)/K^2$ in mixed groups and
+$\E[f(1-f)]=(K-1)\sigma^2/K$, we have the exact bound
+\[
+ w_K(p)=\frac{\E\sqrt{f(1-f)}}{\sigma^2}
+ \le\frac{K}{\sqrt{K-1}}\frac{\E[f(1-f)]}{\sigma^2}
+ =\boxed{\sqrt{K-1}}.
+\]
+Without dividing by $\widehat\sigma$, $w_K=(K-1)/K$.
+At $K=8$, $p=0.01$: $92\%$ of groups give zero update, and $w_8=2.61$,
+not $1/\sigma\approx10$. Normalization amplifies informative updates; it
+cannot make them more frequent.
+
+\textbf{Conclusion.}
+With a single prompt, the GRPO update is the ordinary gradient rescaled by
+$1/\sigma$. It points in the same direction as the unbiased estimator but takes
+a step $1/\sigma$ times longer, and Section~3 shows that this longer step still
+increases $p$. To say anything when we average over multiple prompts, the
+prompts must not interfere. If $X_iX_j^\top=0$, each $p_i$ depends only on
+$X_i\theta$, so GRPO is gradient ascent with step size $\eta/\sigma_i$ on
+orthogonal subspaces, and the single-prompt guarantee holds on each one. When
+prompts share features, GRPO follows the reweighted direction
+$\frac1n\sum_i\nabla p_i/\sigma_i$, which favors prompts with $p_i$ near $0$
+or $1$. This direction differs from $\nabla J$, so ascent of $J$ requires
+bounding the interference. With finite groups, the rescaling is at most
+$\sqrt{K-1}$ in every case.
+
+\vspace{1pt}
+{\small \textbf{Reference.} Ge et al. (2026), \emph{Why GRPO Needs Normalization},
+\href{https://arxiv.org/abs/2601.23135v1}{arXiv:2601.23135v1}.}
+\end{document}

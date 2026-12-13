@@ -1,0 +1,384 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath,amssymb,booktabs,array}
+\usepackage[pdfusetitle]{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue}
+\newcommand{\E}{\mathbb E}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\Bin}{\operatorname{Bin}}
+\newcommand{\KL}{\operatorname{KL}}
+\newcommand{\Normal}{\mathcal N}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\title{Whitening optimizers for GRPO}
+\author{}
+\date{December 7, 2026}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+Statistical whitening chooses a model for the stochastic gradient, tracks it by
+regularized maximum likelihood, and steps along the whitened mean. We choose the model
+from the structure of the GRPO gradient. Every group with mixed rewards contributes the
+same noise, and every other group contributes nothing. The batch gradient is therefore a
+Gaussian whose mean and covariance both scale with the observed number of mixed groups.
+This one fact explains most of the measured excess kurtosis. It also explains why
+robust location estimates do not help. It leads to an optimizer with four parts: a hurdle
+model for the mean, a covariance estimated within each batch, a tracking weight set by
+the size of the previous step, and shrinkage of the whitened step.
+\end{abstract}
+
+\section{Statistical whitening}\label{sec:setup}
+
+Write the sampled actor gradient in ascent convention as
+\[
+ g_t=m_t+\epsilon_t,\qquad \Cov(\epsilon_t)=V_t .
+\]
+Statistical whitening \cite{parshakova} has three steps.
+\begin{enumerate}
+\item Choose a model for the distribution of $g_t$.
+\item Track its parameters by maximum likelihood, regularized by the KL divergence to the
+ previous estimate.
+\item Step along the whitened mean,
+ \begin{equation}
+ d_t=(\hat V_t+\tau I)^{-1/2}\hat m_t,\qquad \theta_{t+1}=\theta_t+\eta d_t,\qquad \tau>0 .
+ \label{eq:step}
+ \end{equation}
+\end{enumerate}
+A Gaussian model with diagonal covariance gives a method close to Adam. A Kronecker
+covariance gives MN and its diagonal version MND. We keep the third step and the
+covariance structure, and change the first two steps to fit GRPO.
+
+\section{Structure of the GRPO gradient}\label{sec:structure}
+
+\paragraph{One group.}
+A prompt has $K$ responses with binary rewards, of which $M$ succeed. Let $f=M/K$ and let
+$s_M^2=Kf(1-f)/(K-1)$ be the sample reward variance. Response $i$ has advantage
+$(r_i-f)/s_M$ and score $S_i=\nabla_\theta\log\pi_\theta(y_i\mid x)$. Collecting
+successes and failures, the group gradient is
+\[
+ G=c_M(\bar S_1-\bar S_0),\qquad c_M=\frac{f(1-f)}{s_M},
+\]
+where $\bar S_r$ is the mean score of the responses with reward $r$. If $M=0$ or $M=K$,
+all advantages vanish and $G=0$. We call a group with $0<M<K$ \emph{mixed}.
+
+\paragraph{Every mixed group has the same noise.}
+Suppose successful and failed responses have the same score covariance $\Sigma$. Then
+\[
+ c_M^2=\frac{f(1-f)(K-1)}{K},\qquad
+ \Cov(\bar S_1-\bar S_0)=\Big(\frac1M+\frac1{K-M}\Big)\Sigma=\frac{\Sigma}{Kf(1-f)} .
+\]
+Multiplying,
+\[
+ \Cov(G\mid M)=\Omega,\qquad \Omega=\frac{K-1}{K^2}\Sigma,\qquad 0<M<K .
+\]
+The covariance does not depend on $M$. Standardizing the advantages exactly cancels the
+dependence on the success count.
+
+\paragraph{One batch.}
+A batch has $J$ groups, of which $n_t$ are mixed. Let $\mu$ be the expected gradient of a
+mixed group, and $\pi$ the probability that a group is mixed. With the sequence-mean
+reduction, $g_t$ is the average of $J$ group gradients, so
+\begin{equation}
+ g_t\mid n_t\;\sim\;\Normal\!\Big(\frac{n_t}{J}\mu,\;\frac{n_t}{J^2}\Omega\Big),
+ \qquad n_t\sim\Bin(J,\pi).
+ \label{eq:batch}
+\end{equation}
+The Gaussian form is a central-limit approximation. The essential point is that the mean
+and the covariance both scale with $n_t$, and $n_t$ is observed. It is read off the
+batch's success histogram. Averaging over $n_t$,
+\begin{equation}
+ m=\E g_t=\pi\mu,\qquad
+ V=\Cov g_t=\frac{\pi}{J}\Omega+\frac{\pi(1-\pi)}{J}\mu\mu^\top\approx\frac{\pi}{J}\Omega .
+ \label{eq:moments}
+\end{equation}
+We drop the rank-one term because the noise-to-signal ratio is between $50$ and $380$.
+
+\paragraph{Kurtosis.}
+Let $X=\sqrt v\,Z$ with $Z\sim\Normal(0,1)$ independent of a random variance $v$. Then
+$\E X^2=\E v$ and $\E X^4=3\E v^2$, so
+\[
+ \frac{\E X^4}{(\E X^2)^2}-3=3\,\frac{\Var(v)}{(\E v)^2}.
+\]
+A Gaussian whose variance changes from sample to sample has heavy tails. By
+\eqref{eq:batch}, each coordinate of $g_t$ has variance proportional to $n_t$, so
+\[
+ \text{excess kurtosis}\approx 3\,\frac{\Var(n_t)}{(\E n_t)^2}=\frac{3(1-\pi)}{J\pi}.
+\]
+At the SFT checkpoint, $J=64$ and $\pi=.049$, so a batch has on average $3.1$ mixed
+groups. The formula gives $0.91$. The measured coordinate-median excess kurtosis is
+$0.96$. Most of the measured tail is therefore variation in $n_t$. The estimate ignores
+token-mean weighting and the KL term. It predicts that kurtosis falls as $\pi$ grows. The
+value $0.13$--$0.15$ measured at step 500 corresponds to $\pi\approx .25$, which the
+logged mixed fractions can confirm.
+
+\section{Why robust location estimates do not help}\label{sec:robust}
+
+A Student model assumes $g_t\mid\lambda_t\sim\Normal(m,C/\lambda_t)$: a fixed mean and a
+random scale. It estimates $\lambda_t$ from the size of the residual and down-weights
+batches with large residuals. M-estimators such as Huber, signed rank and Catoni bound the
+influence of each innovation. They converge to the point where the expected score is zero,
+which is the mean only under symmetric noise.
+
+The model \eqref{eq:batch} shows three problems.
+\begin{enumerate}
+\item \emph{The mean moves with the scale.} A batch with many mixed groups has a large
+ residual and also the most signal. Down-weighting it discards signal. A batch with $n_t=0$
+ has a small residual and gets the largest weight, although it carries no reward signal.
+ At SFT, $\Pr(n_t=0)=.951^{64}\approx 4\%$.
+\item \emph{The update needs the mean.} The gradient is zero-inflated and skewed, so a
+ robust location lies between $0$ and $\pi\mu$. In the synthetic rare-signal test, Student
+ momentum had bias $-0.19$ on a signal coordinate of size $0.3$.
+\item \emph{The tails are mild.} Excess kurtosis is at most $1.1$. Matched-gain robust
+ scores reduced frozen-probe error by at most $6\%$. A slower EMA reduced it by $13\%$ but
+ tracked mean shifts worse. The limiting factors are the noise-to-signal ratio and drift.
+\end{enumerate}
+Robust scores remain useful as a guard against numerical spikes.
+
+\section{The hurdle model}\label{sec:hurdle}
+
+A hurdle model describes an outcome in two parts: whether it is nonzero, and its value
+when it is. Here a group either is mixed or contributes nothing, and \eqref{eq:moments}
+factors the mean as
+\[
+ m=\pi\mu .
+\]
+We estimate the two factors separately, because they behave differently. The fraction
+$\pi$ is a scalar, observed through $n_t/J$ with $J$ samples per step. It is easy to
+estimate and can be tracked quickly:
+\[
+ \hat\pi_t=\beta_\pi\hat\pi_{t-1}+(1-\beta_\pi)\frac{n_t}{J}.
+\]
+The direction $\mu$ is high-dimensional and noisy. For $n_t>0$, rescaling
+\eqref{eq:batch} gives an observation of it:
+\begin{equation}
+ u_t=\frac{J}{n_t}g_t\;\sim\;\Normal\!\Big(\mu,\;\frac{\Omega}{n_t}\Big).
+ \label{eq:hurdle-obs}
+\end{equation}
+A batch with $n_t$ mixed groups is worth $n_t$ samples of $\mu$. A batch with $n_t=0$ is
+worth nothing. This weighting is the reverse of the Student weighting.
+
+\paragraph{The whitened step scales with $\sqrt\pi$.}
+By \eqref{eq:moments}, the whitened mean is
+\[
+ d=V^{-1/2}m=\Big(\frac{\pi}{J}\Omega\Big)^{-1/2}\pi\mu=\sqrt{\pi J}\;\Omega^{-1/2}\mu .
+\]
+The step direction depends only on $\mu$. Its length grows as the square root of the
+fraction of informative groups.
+
+\paragraph{Token-mean loss.}
+The implemented loss averages over tokens, not sequences. Replace \eqref{eq:batch} by
+$g_t\sim\Normal(a_t\mu,v_t\Omega)$. Treating token scores as independent,
+$v_t\propto\sum_iA_i^2L_i/T_t^2$, where $A_i$ is the advantage and $L_i$ the length of
+response $i$, and $T_t=\sum_iL_i$. Take $a_t$ to be the share of tokens in mixed groups,
+and check this by regressing probe gradients on $a_t$. Everywhere below, $n_t$ becomes
+$a_t^2/v_t$ and $u_t$ becomes $g_t/a_t$.
+
+\paragraph{KL term.}
+The reference-KL gradient is not gated by $n_t$, and its noise trace is about $10^{-4}$ of
+the reward noise trace. Track it with an ordinary EMA $\hat g^{\rm KL}_t$ and add it to the
+mean.
+
+\section{Tracking}\label{sec:tracking}
+
+\subsection{Covariance from within the batch}\label{sec:within}
+
+The tracker in \cite{parshakova} sees one gradient per step, so each step adds a rank-one
+term to the covariance estimate. A GRPO batch contains more information. Split its groups
+into $H$ shards of equal size, with shard gradients $g_{t,1},\dots,g_{t,H}$ and mean
+$g_t$. At fixed $\theta$ the shards are independent with covariance $H\Var(g_t\mid n_t)$,
+so
+\[
+ \hat V^{\rm in}_t=\frac{1}{H(H-1)}\sum_{h=1}^H(g_{t,h}-g_t)(g_{t,h}-g_t)^\top
+\]
+is unbiased for $\Var(g_t\mid n_t)=n_t\Omega/J^2$. By \eqref{eq:batch}, for $n_t>0$,
+\[
+ \hat\Omega_t=\beta_\Omega\hat\Omega_{t-1}+(1-\beta_\Omega)\frac{J^2}{n_t}\hat V^{\rm in}_t .
+\]
+This update is the regularized MLE with $H-1$ degrees of freedom per step, so
+$\beta_\Omega$ can be smaller than in the one-sample tracker. Since $\theta$ is fixed
+within a step, drift of the mean does not enter $\hat\Omega$. An exponential average of
+$g_t$ over time, in contrast, counts drift as noise and inflates the covariance exactly
+when the policy moves.
+
+In the diagonal case this costs two parameter-sized buffers, $\sum_hg_{t,h}$ and
+$\sum_hg_{t,h}^{\odot2}$. In the Kronecker case it costs $H$ small Gram products per
+matrix. The split-batch appendix of \path{robust_covariance_research.tex} is the case
+$H=2$.
+
+\subsection{The mean: regularized MLE with a varying weight}\label{sec:mean}
+
+\paragraph{Fixed weight.}
+Hold the covariance fixed. The mean update of \cite{parshakova} solves
+\[
+ \min_m\;(1-\beta)\,\tfrac12\|g_t-m\|^2_{V^{-1}}
+ +\beta\KL\big(\Normal(m_-,V)\,\|\,\Normal(m,V)\big),
+\]
+where $m_-$ is the previous estimate and $\|x\|_A^2=x^\top Ax$. With equal covariances the
+KL term equals $\tfrac12\|m-m_-\|^2_{V^{-1}}$. Setting the gradient to zero gives
+\[
+ m=m_-+(1-\beta)(g_t-m_-),
+\]
+an exponential moving average.
+
+\paragraph{The same problem as Bayesian filtering.}
+Divide the objective by $1-\beta$. The penalty is now the negative log density of a
+Gaussian prior on $m$ with mean $m_-$ and covariance $P^-=\frac{1-\beta}{\beta}V$. The
+data term is a Gaussian observation of $m$ with noise covariance $R=V$. The minimizer is
+the posterior mean, which is the Kalman update \cite{boyd-kalman} with gain
+\[
+ k=P^-(P^-+R)^{-1}=1-\beta .
+\]
+A fixed $\beta$ fixes the prior covariance at a constant multiple of the noise
+covariance. It assumes the mean moves by the same relative amount at every step.
+
+\paragraph{Computed weight.}
+Model the drift explicitly as $m_t=m_{t-1}+w_t$ with $w_t\sim\Normal(0,Q_t)$. Then the
+prior covariance is the previous posterior covariance plus the drift:
+\[
+ P^-_t=P_{t-1}+Q_t,\qquad k_t=P^-_t(P^-_t+R_t)^{-1},\qquad P_t=(I-k_t)P^-_t .
+\]
+The objective is the same regularized likelihood as before, with weight $\beta_t=1-k_t$
+recomputed each step. This matters because no fixed $\beta$ works on this problem. In the
+replay, a slow average was best while the policy was frozen and worst after a mean shift.
+
+\paragraph{Drift from the step.}
+The mean gradient changes because $\theta$ changes, by roughly $(\partial m/\partial\theta)\,\Delta\theta$. We know $\Delta\theta$ because we chose it. The simplest model
+consistent with this is
+\[
+ Q_t=\omega_t\Omega,\qquad \omega_t=c\,\frac{\eta^2\|d_{t-1}\|^2}{p_b},
+\]
+where $p_b$ is the size of the parameter block and $c$ is one scalar. We fit $c$ by
+one-step predictive likelihood on training traces. A variant replaces
+$\eta^2\|d_{t-1}\|^2$ with the measured KL divergence between consecutive policies.
+
+\paragraph{The recursion.}
+Apply the filter to the hurdle observation \eqref{eq:hurdle-obs}. Then $R_t=\Omega/n_t$
+and $Q_t=\omega_t\Omega$. If the posterior covariance starts as a multiple of $\Omega$,
+it stays one, $P_t=\kappa_t\Omega$. The filter reduces to a scalar recursion per block:
+\begin{equation}
+ k_t=\frac{\kappa_{t-1}+\omega_t}{\kappa_{t-1}+\omega_t+1/n_t},\qquad
+ \hat\mu_t=\hat\mu_{t-1}+k_t(u_t-\hat\mu_{t-1}),\qquad
+ \kappa_t=(1-k_t)(\kappa_{t-1}+\omega_t).
+ \label{eq:recursion}
+\end{equation}
+Each quantity has one role.
+\begin{itemize}
+\item $n_t$ sets the value of the current batch.
+\item $\omega_t$ sets how far the target moved since the last step. Large steps shorten
+ the memory and small steps lengthen it.
+\item $\kappa_t$ is the remaining uncertainty about $\mu$. Section~\ref{sec:shrinkage}
+ uses it.
+\end{itemize}
+When $n_t=0$, $k_t=0$, so $\hat\mu$ stays put while $\kappa_t$ grows by $\omega_t$. The
+next informative batch then counts more. With $\omega_t=0$ the recursion is a weighted
+average of the $u_t$ with weights $n_t$.
+
+\paragraph{What is essential.}
+Calling this a Kalman filter is a convenience. The method is the regularized MLE of
+\cite{parshakova} with weight $\beta_t=1-k_t$ from \eqref{eq:recursion}. The covariance
+keeps a fixed weight $\beta_\Omega$: the within-batch estimate already has $H-1$
+degrees of freedom per step and contains no drift.
+
+\section{Shrinkage of the whitened step}\label{sec:shrinkage}
+
+The noise-to-signal ratio is large, so error in $\hat\mu$ dominates the step. Consider one
+parameter block of size $p_b$, with whitened step $d_b=\hat V^{-1/2}\hat\pi\hat\mu$. Its
+error is $\hat V^{-1/2}\hat\pi(\hat\mu-\mu)$. Treating $\hat\pi$ as exact and using
+$V=\pi\Omega/J$, this error has covariance
+\[
+ \sigma_t^2I,\qquad \sigma_t^2=\pi^2\kappa_t\Big(\frac{\pi}{J}\Big)^{-1}=\pi J\kappa_t .
+\]
+Place the prior $\mu\sim\Normal(0,s_b^2\Omega)$ on the block and estimate $s_b$ from the
+data. The resulting positive-part James--Stein estimate is
+\[
+ d_b\leftarrow\Big(1-\frac{(p_b-2)\,\hat\pi J\kappa_t}{\|d_b\|^2}\Big)_+d_b .
+\]
+For a fixed-weight average, replace $\hat\pi J\kappa_t$ by
+$1/n_{\rm eff}=(1-\beta)/(1+\beta)$. A block whose step is no larger than its noise
+level takes no step, so the KL budget goes to blocks with signal. In the Gaussian model,
+this has lower error than the unshrunk step whenever $p_b\ge3$.
+
+\section{The algorithm}\label{sec:algorithm}
+
+At each step $t$:
+\begin{enumerate}
+\item Compute the shard gradients $g_{t,h}$ of the reward loss, their mean $g_t$, the
+ mixed count $n_t$, and the KL-penalty gradient.
+\item Update $\hat\pi_t$, and, if $n_t>0$, $\hat\Omega_t$
+ (Section~\ref{sec:within}).
+\item Update $\hat\mu_t$ and $\kappa_t$ by \eqref{eq:recursion}, with
+ $\omega_t=c\,\eta^2\|d_{t-1}\|^2/p_b$.
+\item Set $\hat V_t=\hat\pi_t\hat\Omega_t/J$ and
+ $d_t=(\hat V_t+\tau I)^{-1/2}(\hat\pi_t\hat\mu_t+\hat g^{\rm KL}_t)$.
+\item Shrink each block of $d_t$ (Section~\ref{sec:shrinkage}).
+\item Set $\theta_{t+1}=\theta_t+\eta d_t$.
+\end{enumerate}
+The covariance can be diagonal or Kronecker, as in \cite{parshakova}.
+
+\section{A baseline that minimizes whitened variance}\label{sec:baseline}
+
+The previous sections keep the GRPO estimator. This section changes it.
+
+GRPO's group baseline discards every unmixed group. At SFT these are $95\%$ of groups.
+Replace the group mean by a baseline $b$ shared across groups:
+\[
+ \hat g_b=\frac1N\sum_{i=1}^N(r_i-b)S_i .
+\]
+Since $\E S_i=0$ under the policy, $\hat g_b$ is unbiased for any fixed $b$. The error that
+enters the whitened step \eqref{eq:step} is
+$\operatorname{tr}\big(W\Cov\hat g_b\big)$ with $W=(\hat V+\tau I)^{-1}$. Only the second
+moment $\E[(r-b)^2\|S\|_W^2]$ depends on $b$. Setting its derivative to zero gives
+\[
+ b^\star=\frac{\E\big[r\,\|S\|^2_W\big]}{\E\big[\|S\|^2_W\big]} .
+\]
+The whitening metric determines the baseline. If the score energy $\|S_i\|_W^2$ is
+roughly proportional to the response length $L_i$, then
+$b^\star\approx\sum_ir_iL_i/\sum_iL_i$. Fitting $b^\star$ on the other half of the batch
+keeps $\hat g_b$ unbiased. In the synthetic rare-success test this cross-fitted estimator
+reduced error from $.556$ to $.018$.
+
+The estimator targets the gradient of expected reward, not the normalized GRPO objective.
+It must therefore be compared on task performance, as a separate experiment.
+
+\section{Experiments}\label{sec:experiments}
+
+\begin{center}
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{0.52\textwidth}>{\raggedright\arraybackslash}p{0.27\textwidth}l}
+\toprule
+Test & Data & Cost\\
+\midrule
+Measured kurtosis against $3(1-\pi)/(J\pi)$ at all 25 probes & Existing probes & CPU\\
+Hurdle replay at matched gain; refit Student $\nu$ to residuals
+standardized by \eqref{eq:batch}. The model predicts $\nu$ rises from about 6 to above 30.
+& Existing probes with success histograms & CPU\\
+Shrinkage replay & Existing probes & CPU\\
+Fit the drift coefficient $c$ & Training traces and update norms & CPU\\
+Within-batch covariance, $H=8$ & New per-shard probe sketches & GPU\\
+Full method against tuned Muon and AdamW: generated tokens to two consecutive
+development evaluations at or above $3\%$ pass@1. Muon took 147M tokens and AdamW 206M.
+& Live runs & GPU\\
+Cross-group baseline & Live runs & GPU\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The first three tests use data already on disk. The kurtosis test and the $\nu$ refit
+test the model \eqref{eq:batch} directly. If the model is wrong, the rest of the method
+loses its justification.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{0pt}
+\bibitem{parshakova}
+T.~Parshakova, R.~M. Gower, and P.~Orenstein.
+\href{https://arxiv.org/abs/2610.24839}{Stochastic optimization methods through statistical whitening}.
+arXiv:2610.24839, 2026.
+
+\bibitem{boyd-kalman}
+S.~Boyd.
+\href{https://ee363.stanford.edu/archive/lectures/kf.pdf}{The Kalman filter}.
+EE363, Lecture 8, Stanford University, 2009.
+\end{thebibliography}
+\end{document}

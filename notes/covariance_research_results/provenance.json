@@ -1,0 +1,28 @@
+{
+  "seed": 1701,
+  "online_seed": 1901,
+  "repeats": 64,
+  "groups": 64,
+  "group_size": 8,
+  "dimensions": 8,
+  "online_initialization": "oracle common mean and covariance; isolates tracking",
+  "synthetic_only": false,
+  "source_sha256": "15927be4fe3832068d86e492692c18c232d479f0abf935b7ae44eaf842e8ef5a",
+  "snapshot": "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/reports/gradient_properties/20261103T024905Z",
+  "saved_probe_sha256": {
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/shared_sft_step0/diagnostics/1793632274224886003_36aeb67f/samples_000001_000032.npz": "e5aebe4d496b95f8a4f98a8efffbce3494f3c0ea0111eb757058ec496309cdee",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/shared_sft_step0/diagnostics/1793632274224886003_36aeb67f/samples_000033_000064.npz": "4d44b9128dba8d515b0fe09e95367786b8cdbff86859b5c8f111e43553548ee1",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/shared_sft_step0/diagnostics/1793632274224886003_36aeb67f/samples_000065_000096.npz": "eca31378380e1385a1a101a3e87de5f1f241c86f8208792ef60be13d89af9386",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/shared_sft_step0/diagnostics/1793632274224886003_36aeb67f/samples_000097_000128.npz": "04b9a4372b877220290a287bcaabd90c9309b810322aca4be91d6bb0d3686fc3",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/adamw_lr1e-05_seed11_step2000/diagnostics/1793632274224553280_452e53dd/samples_000001_000032.npz": "29b3504696a605b8154e70c71e8cbebfb4c31c2be9765732e79752fc29721f24",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/adamw_lr1e-05_seed11_step2000/diagnostics/1793632274224553280_452e53dd/samples_000033_000064.npz": "7fcd60b8da5a8a48bccb1dac5fd53070a2a8332462bf63c2020c476965243f7e",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/adamw_lr1e-05_seed11_step2000/diagnostics/1793632274224553280_452e53dd/samples_000065_000096.npz": "d1b1dcccee55ad2b7f9c3548f1d6c8814a2818502bbf5673dec3a5048a4c62c8",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/adamw_lr1e-05_seed11_step2000/diagnostics/1793632274224553280_452e53dd/samples_000097_000128.npz": "a83a701d568aff9f57622e1c3688b4daeb79c444969cdc129d8aaf1038030ce0",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/muon_lr5e-05_seed11_step2000/diagnostics/1793632274596785053_5da44dbd/samples_000001_000032.npz": "766ee05c40d6298b9223a7be9c90a3e55d7a7024a67d59b0c52323bb1ca7a03f",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/muon_lr5e-05_seed11_step2000/diagnostics/1793632274596785053_5da44dbd/samples_000033_000064.npz": "6964ed95bcd58ae6365507c2d3963d4faf7650476fafbe1f0ad1fcd3dd02c68c",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/muon_lr5e-05_seed11_step2000/diagnostics/1793632274596785053_5da44dbd/samples_000065_000096.npz": "23e749343bd30096c1ba9c3f0ac94ccdaadc68c056b75df46648be33dff73c2e",
+    "/mnt/ceph/users/tparshakova/chess-gradient-study-20m/revisions/main-4seeds-gpuxl-20261101/probes/muon_lr5e-05_seed11_step2000/diagnostics/1793632274596785053_5da44dbd/samples_000097_000128.npz": "100916db16b1e48811b2428b861da35a6f5515b76e522a04790c5cccf0d16967"
+  },
+  "sketch_repeated_partitions": 12,
+  "sketch_dimensions_per_block": 16
+}

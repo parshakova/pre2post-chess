@@ -1,0 +1,440 @@
+\documentclass[11pt]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage{amsmath,amssymb,booktabs}
+\usepackage[pdfusetitle]{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue,citecolor=blue}
+\newcommand{\E}{\mathbb E}
+\newcommand{\Cov}{\operatorname{Cov}}
+\newcommand{\Var}{\operatorname{Var}}
+\newcommand{\diag}{\operatorname{diag}}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\title{Robust whitening for GRPO}
+\author{}
+\date{December 3, 2026}
+
+\begin{document}
+\maketitle
+\begin{abstract}
+We use the sampled GRPO gradient to estimate a changing mean, then whiten the estimate
+with the sampling covariance. At matched local tracking gain, signed-rank momentum
+had the lowest frozen-policy error among the robust scores we tested. Catoni momentum
+responded best to imposed mean shifts. We give a calibrated Huber baseline, an online
+Student tracker for location, covariance, and degrees of freedom, and a directional tail penalty with a
+closed-form cubic step.
+\end{abstract}
+
+\section{The gradient we want}\label{sec:fast-grpo}
+
+Fix the policy and write the sampled actor gradient in ascent convention as
+\[
+ G=m+N,\qquad m=\E G,\qquad V=\Cov(N).
+\]
+Here $G$ is the negative gradient of the implemented actor loss, including its token-mean
+reduction and reference KL term. When the policy changes, so do
+$m$ and $V$. Statistical whitening \cite{parshakova} tracks them and takes the step
+\begin{equation}
+ B_t=(\hat V_t+\tau I)^{1/2},\qquad
+ d_{0,t}=B_t^{-1}\hat m_t,\qquad
+ \theta_{t+1}=\theta_t+\eta_t d_{0,t},\qquad \tau>0.
+ \label{eq:fast-grpo-step}
+\end{equation}
+Each component is scaled by its damped sampling standard deviation in the diagonal
+case. The location-score comparisons use a common covariance estimator. For raw mean $\bar g$
+and variance vector $v$, a centered exponential average with decay $\beta_V$ gives
+\[
+ e=g_t-\bar g,\qquad
+ \bar g^+=\bar g+(1-\beta_V)e,\qquad
+ v^+=\beta_Vv+\beta_V(1-\beta_V)e^{\odot2}.
+\]
+This follows by retaining the old weight $\beta_V$, adding $g_t$ with weight
+$1-\beta_V$, and centering at the new mean. The robust location replaces $\bar g$
+in the step. The covariance $\hat V_t=\diag(v^+)$ estimates sampling variation
+when the policy changes slowly over the averaging window.
+
+\paragraph{Why GRPO produces bursts.}\label{sec:why-heavy-tails}
+For a prompt $x$ with $K$ responses, let $M$ be the number of successes, $f=M/K$,
+and $s_M^2=Kf(1-f)/(K-1)$ the sample reward variance. Response $Y_i$ has reward $R_i$,
+advantage $A_{R_i}=(R_i-f)/(s_M+\epsilon_A)$, and score
+$S_i=\nabla_\theta\log\pi_\theta(Y_i\mid x)$. Collecting success and failure scores in
+a mixed group gives
+\begin{equation}
+ G_K=\frac1K\sum_i A_{R_i}S_i
+     =\frac{f(1-f)}{s_M+\epsilon_A}(\bar S_1-\bar S_0),
+ \label{eq:binary-group}
+\end{equation}
+where $\bar S_r$ is the mean sequence score for outcome $r$. Both equal-reward groups
+give zero reward gradient. At the chess SFT checkpoint, only $4.9\%$ of groups give mixed
+rewards, about three groups per batch of 64. In 128 fixed-prompt probes per checkpoint,
+the noise trace divided by the debiased squared mean was $381$ at SFT and $47$--$112$
+at step 500. Coordinate-median excess kurtosis rose from $.13$--$.15$ at step 500 to
+$.49$--$1.10$ at step 2,000. See \path{notebooks/grpo_gradient_properties.ipynb}.
+
+Different reward counts can give different noise scales. Even if a centered projection
+is Gaussian given $M$ with variance $v_M$, its unconditional excess kurtosis is
+$3\Var(v_M)/(\E v_M)^2$. This follows by averaging its second and fourth moments.
+A large gradient can therefore carry both rare reward signal and unusually large
+sampling error.
+
+\section{Robust momentum}\label{sec:huber-momentum}
+
+Work in one coordinate. Let $s>0$ be its lagged noise scale, and let $z=(g_t-u)/s$
+be the innovation in noise units. For a loss $\rho$ with derivative $\phi$, one
+stochastic gradient step on $\E[s^2\rho((G-u)/s)]$ gives
+\begin{equation}
+ u^+=u+\gamma s\,\phi(z).
+ \label{eq:huber-momentum}
+\end{equation}
+Use this coordinatewise and put the resulting vector into \eqref{eq:fast-grpo-step}.
+An odd score has zero expected update at the mean under symmetric noise. Under skew,
+different scores can have different population locations.
+
+\paragraph{Huber baseline.}\label{sec:calibrate-huber}
+A quadratic loss up to $|z|=k$ and a linear continuation beyond it gives
+$\phi(z)=\operatorname{clip}(z,-k,k)$. Below the cutoff, the update is an exponential
+average. Above it, the update magnitude is capped at $\gamma sk$.
+Set $s_i=(\hat V_{ii,t-1}+\tau)^{1/2}$ and take $k$ as the 80th percentile of past
+standardized innovation magnitudes, pooled within each block. The raw cutoff in
+coordinate $i$ is $c_i=s_i k$. To track a target exceedance rate $p=.2$, update
+$\log k$ after each batch by a small gain times the observed exceedance fraction minus $p$.
+
+\paragraph{Match the tracking gain.}
+Near the population location, a small change in $u$ changes the expected score in
+\eqref{eq:huber-momentum} at rate $-a$ with $a=\E[\phi'(z)]$. Thus the local tracking gain
+is $\gamma a$. Compare methods at a common gain $\gamma_0$ by using
+$\gamma=\gamma_0/\hat a$, with $\hat a$ estimated on past data. For Huber, $a$ is
+the in-band probability when the distribution has no atoms at the cutoff. A $20\%$
+exceedance rate gives $\gamma=.05$ to match an EMA with gain $.04$.
+
+\paragraph{Signed-rank momentum.}\label{sec:other-robust-momentum}
+Let $F$ be a continuous fit to the distribution of past $|z|$. Take a symmetric $U$
+with $\Pr(|U|\le r)=F(r)$ and use the loss $\rho(z)=\E|z+U|$. Averaging the signs of
+$z+U$ gives the score
+\begin{equation}
+ \phi(z)=\operatorname{sign}(z)F(|z|).
+ \label{eq:rank-score}
+\end{equation}
+The score is bounded by one. It is determined by the rank of the innovation magnitude.
+If $U$ is uniform on $[-k,k]$, this reduces to a scaled Huber score. In the optimizer,
+fit $F$ from pooled, standardized residuals in a block and use an interpolated table
+held fixed over a calibration window. Estimate $a$ by finite differences of the score
+on those residuals.
+
+\paragraph{Catoni momentum.}
+Use the score \cite{catoni-mean}
+\begin{equation}
+ \phi(z)=\frac{\operatorname{sign}(z)}{b}
+ \log(1+b|z|+b^2z^2/2),\qquad
+ b=\sqrt{\frac{2\log(2/\delta)}{n_{\rm eff}}},\qquad
+ n_{\rm eff}=\frac{1+\beta_0}{1-\beta_0}.
+ \label{eq:catoni-score}
+\end{equation}
+It is nearly linear near zero and grows logarithmically in the tails, which lets a
+large innovation move momentum more than a capped score does. The log-quadratic
+form gives $\E[\exp(b\phi(Z))]\le 1+b\E Z+b^2\E Z^2/2$, so the scale can be
+calibrated using second moments. Here $n_{\rm eff}$ is the inverse sum of squared
+weights of the baseline EMA with decay $\beta_0$. We use the fixed-window scale
+as a starting point for tracking. For $\beta_0=.96$ and $\delta=.1$, $b\simeq .35$.
+
+\section{What the replay shows}\label{sec:calibrated-replay}
+
+We replayed 25 frozen-policy probes with 128 independent rollout batches each.
+In each of twelve overlapping partitions, 32 batches calibrated the scores and
+coordinate scales, 48 supplied the gradient stream, and 48 gave an independent
+reference mean. The sketches contain 16 coordinates from each of four matrices.
+The squared error is computed in common standardized coordinates. An independent
+reference mean adds the same sampling variance to every method's expected error.
+For the shift tests, we added a persistent coordinatewise offset after 24 observations
+and averaged error over the next eight. The probe inventory is identified by the
+snapshot in \path{notes/covariance_research_results/provenance.json}.
+
+\begin{center}
+\small
+\begin{tabular}{lrrr}
+\toprule
+Error relative to EMA at gain $.04$ & Frozen & Shift $.5s$ & Shift $2s$ \\
+\midrule
+EMA at gain $.028$ & $.872$ & $1.065$ & $1.105$ \\
+Huber at the 80th percentile & $.957$ & $1.007$ & $1.099$ \\
+Signed rank & $.944$ & $1.009$ & $1.097$ \\
+Catoni & $.988$ & $1.000$ & $1.011$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+The robust scores use matched local gains. The rank sensitivity has a floor of $.25$.
+Leave-one-seed-out calibration over
+Huber cutoffs at the 70th, 80th, 90th, and 95th percentiles, plus ordinary EMA,
+chose the 80th percentile in every fold. The cutoff averaged $1.26s$.
+A slower EMA gave the lowest frozen error in the table. Among the robust scores,
+signed rank gave the lowest frozen error and Catoni gave the smallest error after
+the imposed shifts.
+
+\paragraph{Other estimates.}\label{sec:three-robust-replay}
+At matched gain, Student $t_8$ momentum gave frozen error $.952$ and error $1.093$
+after the $2s$ shift. A median of three interleaved exponential means gave frozen
+error $1.160$. In a separate three-checkpoint pilot, reward-count regression and a
+signed Pareto correction increased error relative to their Huber controls.
+Weighting the average of two independent batch gradients by their disagreement
+improved error at one checkpoint and increased it at the other two. These comparisons
+put calibrated Huber, signed rank, and Catoni first in the fixed-covariance comparison.
+
+\section{Online Student whitening}\label{sec:student-whitening}
+
+\paragraph{Model.}
+For a block of $p$ parameters, model each observed gradient as
+\[
+ \lambda_t\sim\operatorname{Gamma}(\nu/2,\nu/2),\qquad
+ g_t\mid\lambda_t\sim\mathcal N(m,S/\lambda_t).
+\]
+The Gamma law uses shape and rate. It has mean one and variance $2/\nu$.
+Integrating out $\lambda_t$ gives $t_\nu(m,S)$. Fit the mean $m$, positive diagonal
+scale $S$, and degrees of freedom $\nu>2$. The covariance is $V=\nu S/(\nu-2)$.
+The negative log likelihood is \cite{liu-rubin}
+\[
+ \begin{aligned}
+ \ell_t(m,S,\nu)={}&\tfrac12\log\det S+
+ \tfrac{\nu+p}{2}\log\!\left(1+\frac{(g_t-m)^\top S^{-1}(g_t-m)}{\nu}\right)\\
+ &+\tfrac p2\log(\nu\pi)+\log\Gamma(\nu/2)-\log\Gamma((\nu+p)/2).
+ \end{aligned}
+\]
+
+\paragraph{Fit.}
+Let $m_-,S_-,\nu_-$ be the preceding estimates. Penalize changes in the
+joint law of $(g_t,\lambda_t)$. The KL splits into a Gamma KL and the
+expected conditional Gaussian KL. The common $1/\lambda_t$ cancels in its
+covariance terms, and the mean term uses $\E[\lambda_t]=1$. Thus the fit is
+\begin{equation}
+ \begin{aligned}
+ \min_{m,S,\nu}\quad &(1-\beta)\ell_t(m,S,\nu)
+ +\beta D_{\mathrm{KL}}\bigl(\mathcal N(m_-,S_-)\,\|\,\mathcal N(m,S)\bigr)\\
+ &+\beta D_{\mathrm{KL}}\bigl(\operatorname{Gamma}(\nu_-/2,\nu_-/2)
+ \,\|\,\operatorname{Gamma}(\nu/2,\nu/2)\bigr),
+ \qquad 0<\beta<1.
+ \end{aligned}
+ \label{eq:student-fit}
+\end{equation}
+Use one EM step per batch. Compute the posterior mean of $\lambda_t$ at the old fit,
+\[
+ e=g_t-m_-,\qquad
+ q=\E[\lambda_t\mid g_t]=\frac{\nu_-+p}{\nu_-+e^\top S_-^{-1}e}.
+\]
+The posterior is Gamma with shape $(\nu_-+p)/2$ and rate $(\nu_-+p)/(2q)$.
+The expected likelihood weights the squared residual to $g_t$ by $(1-\beta)q$,
+and the KL weights the residual to $m_-$ by $\beta$. Minimizing gives
+\begin{equation}
+ \alpha=\frac{(1-\beta)q}{\beta+(1-\beta)q},\qquad
+ m^+=m_-+\alpha e,\qquad
+ S^+_{ii}=\beta(S_-)_{ii}+\beta\alpha e_i^2.
+ \label{eq:student-online}
+\end{equation}
+A large standardized residual reduces $q$ and the gain $\alpha$. With $S_-$
+fixed, the scale contribution $\alpha e_i^2$ stays bounded.
+As $\nu_-\to\infty$, $q\to1$ and the Gaussian recursion is recovered.
+
+\paragraph{Fit $\nu$.}
+The Gamma log likelihood depends on $\lambda_t$ through $\lambda_t$ and
+$\log\lambda_t$. Differentiating its expectation under the posterior and the
+old Gamma law gives the scalar equation
+\begin{equation}
+ \begin{aligned}
+ \log(\nu^+/2)-\psi(\nu^+/2)
+ ={}&(1-\beta_\nu)\left[q-1-\psi((\nu_-+p)/2)
+              +\log\frac{\nu_-+p}{2q}\right]\\
+ &+\beta_\nu\left[\log(\nu_-/2)-\psi(\nu_-/2)\right],
+ \end{aligned}
+ \label{eq:student-nu-update}
+\end{equation}
+where $\psi=(\log\Gamma)'$. The left side decreases strictly with $\nu^+$.
+Solve on $[3,64]$, taking the boundary if needed. Setting $\beta_\nu=\beta$
+gives the EM update for \eqref{eq:student-fit}. A larger $\beta_\nu<1$ replaces
+the Gamma KL coefficient by $(1-\beta)\beta_\nu/(1-\beta_\nu)$. Use slower
+adaptation for $\nu$ because it describes variation in precision across batches,
+with one precision per block per batch.
+
+\paragraph{Initialization and step.}
+Start with $\nu=8$, the Gaussian baseline's mean, and its covariance scaled
+by $(\nu-2)/\nu$ to initialize $S$. At each batch whiten $m^+$ with covariance
+$\nu^+ S^+/(\nu^+-2)$ using \eqref{eq:fast-grpo-step}. For the fixed-$\nu$
+baseline retain $\nu^+=\nu_-$. For an adaptive trial use $\beta=.96$ and
+$\beta_\nu=.995$, and compare at matched mean-tracking gain.
+
+At 25 frozen checkpoints, we fitted $m,S$ on 64 batches for
+$\nu\in\{3,4,6,8,12,16,24,32,64,\infty\}$ and scored the full likelihood on 64 held-out batches.
+Using six overlapping partitions and four 16-coordinate sketches per checkpoint,
+the best values were 3 at SFT, 4 at step 1, 24 at step 500, and 3 at step 2,000.
+The pooled best was 6, with 8 within $.0009$ nats per coordinate. The fixed-scale
+$t_8$ momentum also tracked imposed shifts better than $t_3$.
+
+Within a block, $d^\top(g_t-m)$ is Student with scale $\sqrt{d^\top S d}$.
+Equal-variance projections therefore have equal tail probabilities. The
+$a_\ell$ in Section~\ref{sec:tail-risk-optimizer} allow different tail probabilities
+at equal variance.
+
+\section{A step that prices directional outliers}\label{sec:tail-risk-optimizer}
+
+For a fixed step $d$ evaluated on a fresh batch, the error in predicted linear gain is $d^\top N$.
+A power-law model gives
+\[
+ \Pr(d^\top N<-h)\simeq h^{-\nu}\mathcal T(d).
+\]
+Doubling $h$ reduces this probability by a factor $2^\nu$. For instance, the
+Student $t_3$ density decays as $|x|^{-4}$, so integrating beyond $h$ gives
+$\nu=3$. Over a finite rollout horizon this is a model for the observed tails.
+The tail exponent remains to be measured.
+
+\paragraph{How weights affect the tail.}
+Multiplying a residual by $a$ scales its tail coefficient by $|a|^\nu$.
+For a finite sum of independent power-law terms, a single extreme term dominates
+the tail, so their leading coefficients add \cite{hult-tails}. In a group of eight
+with one success, the success advantage has seven times the magnitude of a failure
+advantage. For symmetric score residuals with equal class tail coefficients and
+$\nu=3$, the contribution of that success is $7^3/7=49$ times that of the seven
+failures combined. The corresponding ratio is seven for equal class variances.
+This calculation uses the sequence-summed reward gradient. Fit the optimizer on
+the full actor gradient.
+
+\paragraph{The objective.}
+Model the noise by a few independent symmetric heavy-tailed factors $a_\ell X_\ell$.
+If $\Pr(X_\ell>h)\simeq w_\ell h^{-\nu}$, then
+$\mathcal T(d)=\sum_\ell w_\ell|a_\ell^\top d|^\nu$. The $a_\ell$ give directions of
+extreme noise in parameter space. The weights set their tail coefficients.
+At $\nu=3$, independent unit-variance factors in two dimensions give covariance $I$
+and a tail cost proportional to $|d_1|^3+|d_2|^3$. The unit directions $(1,0)$ and
+$(1,1)/\sqrt{2}$ have equal variance and different tail costs.
+
+Use $\nu=3$ and a lagged fit of the weights and directions. Drop the time subscripts.
+The new direction is
+\begin{equation}
+ d_*=\arg\max_d\left\{\hat m^\top d-\tfrac12 d^\top B d
+          -\tfrac{\lambda}{3}\sum_\ell w_\ell |a_\ell^\top d|^3\right\},
+ \qquad \lambda\ge0.
+ \label{eq:tail-risk-step}
+\end{equation}
+The terms are predicted gain, the whitening metric, and a charge for adverse
+outliers along the step. The objective is strictly concave and gives ordinary
+whitening at $\lambda=0$.
+The cubic measures a tail coefficient. It is well defined for a Student $t_3$
+factor, whose third absolute moment diverges.
+
+\paragraph{Closed form.}\label{sec:closed-form-step}
+Use $a_\ell=B^{1/2}q_\ell$ with orthonormal $q_\ell$. In coordinates
+$x=B^{1/2}d$ and $p=B^{-1/2}\hat m$, the quadratic part is
+$\tfrac12\|x-p\|_2^2$ after completing the square and changing sign. Set
+$u_\ell=q_\ell^\top p$. Each penalized coordinate solves
+$z_\ell+\lambda w_\ell|z_\ell|z_\ell=u_\ell$. Its sign is the sign of $u_\ell$,
+so solving the quadratic for its magnitude gives
+\begin{equation}
+ z_\ell=\frac{2u_\ell}{1+\sqrt{1+4\lambda w_\ell|u_\ell|}},\qquad
+ d_*=B^{-1/2}\!\left(p+\sum_\ell q_\ell(z_\ell-u_\ell)\right).
+ \label{eq:orthogonal-cubic-step}
+\end{equation}
+For coordinate penalties and $B=\diag(b_i)$, this reduces to
+$d_i=2\hat m_i/(b_i+\sqrt{b_i^2+4\lambda w_i|\hat m_i|})$.
+For general linearly independent columns of $A=[a_1,\ldots,a_r]$, let
+$z_0=A^\top d_0$ and $H=A^\top B^{-1}A$. Minimizing the quadratic at fixed
+$z=A^\top d$ gives $d=d_0+B^{-1}AH^{-1}(z-z_0)$. The resulting convex problem
+in $r$ variables has quadratic term $\tfrac12(z-z_0)^\top H^{-1}(z-z_0)$ and the
+same cubic penalty on $z$.
+
+\paragraph{Fit and test.}\label{sec:heavy-split}
+At one policy, subtract independent full-batch gradients on the same prompts.
+Under the cubic model $D=(G_1-G_2)/2^{1/3}$ has the same leading absolute tail
+coefficient as a single batch. The difference removes the common mean,
+the two tails add, and the rescaling divides their coefficient by two.
+Start with one direction per selected block. Keep the large $B^{-1/2}D$ contrasts,
+normalize them to unit norm, and take their leading left singular vector $q_\ell$.
+With $a_\ell=B^{1/2}q_\ell$, fit nonnegative weights by regressing
+$h^3\Pr(|u^\top D|>h)/2$ on $|a_\ell^\top u|^3$ across probe directions $u$ and
+thresholds $h$. Use measured exceedance frequencies and fix $B$ and the basis
+within each calibration window.
+
+Check on independent batches whether the axes improve tail prediction over the
+Student model. Then compare the cubic step with whitening and with a quadratic
+penalty in the same directions, at matched predicted gain or policy KL. The
+criterion is fewer projected outliers at thresholds with enough observations.
+
+\section{Live comparison}
+
+Use calibrated Huber, signed rank, Catoni, and a slower EMA with the same rollout
+budget and covariance tracker. Compare fixed- and adaptive-$\nu$ Student tracking
+with its matched Gaussian control. Include the tuned Muon and AdamW runs.
+Measure generated tokens and elapsed time to two consecutive development evaluations
+at or above $3\%$ pass@1. Include calibration time. In the existing four-seed
+medians, Muon took $147$ million tokens and $1.39$ recorded H200-hours, and AdamW took
+$206$ million and $1.92$ hours. Those hours exclude evaluation. Rollout generation
+accounts for about $90\%$ of recorded time over the first 100 updates, so the test
+is whether a better gradient estimate saves rollouts. See \path{notebooks/grpo_main_results.ipynb}.
+
+\appendix
+\section{Kalman momentum and split gradients}\label{sec:fast-grpo-split}
+
+Let $x_t$ be one coordinate of the mean gradient and $y_t$ its sampled value.
+Use $x_t=x_{t-1}+w_t$ and $y_t=x_t+\epsilon_t$, with a Gaussian initial state
+and independent zero-mean Gaussian noises of variances $Q_t$ and $R_t$.
+Given these variances and $y_{1:t}$, the filter computes \cite{boyd-kalman}
+\[
+ \hat x_t=\E[x_t\mid y_{1:t}],\qquad
+ P_t=\E[(x_t-\hat x_t)^2\mid y_{1:t}].
+\]
+The prediction variance is $P_t^-=P_{t-1}+Q_t$. The measurement update is
+\[
+ k_t=\frac{P_t^-}{P_t^-+R_t},\qquad
+ \hat x_t=\hat x_{t-1}+k_t(y_t-\hat x_{t-1}),\qquad
+ P_t=(1-k_t)P_t^-.
+\]
+
+\paragraph{Set $Q_t$ and $R_t$ from split batches.}
+Split whole prompt groups into equal halves. Let $H_j$ and $L_j$ be the token-summed
+gradient and token count per prompt in half $j$. The observation is
+$y_t=(H_A+H_B)/(L_A+L_B)$. For calibration use
+\[
+ r_j=\frac{H_j-\hat x_{t-1}L_j}{\ell_{t-1}},\qquad
+ D_t=\frac{r_A-r_B}{2},
+\]
+where $\ell_{t-1}$ is a lagged mean length. When $\ell_{t-1}\simeq(L_A+L_B)/2$,
+the average of $r_A,r_B$ approximates $y_t-\hat x_{t-1}$. Conditional on past data,
+independent zero-mean half noises at fixed $x_t$ give $\E[D_t^2]=R_t$ and
+$\E[r_A r_B\mid x_t]=(x_t-\hat x_{t-1})^2$. The latter averages to
+$P_{t-1}+Q_t$ under the filter prediction. After the filter update, set
+\[
+ \begin{aligned}
+ b_{R,t}&=\beta_K b_{R,t-1}+(1-\beta_K)D_t^2,
+ & R_{t+1}&=\max(\tau,b_{R,t}),\\
+ b_{Q,t}&=\beta_K b_{Q,t-1}+(1-\beta_K)(r_A r_B-P_{t-1}),
+ & Q_{t+1}&=\max(0,b_{Q,t}).
+ \end{aligned}
+\]
+Use retention $\beta_K=.96$ for both moments and the length average. Average signed
+$Q$ samples within each block before smoothing. Check $R_t$ against fixed-policy repeats.
+Initialize $\hat x_0$, $b_{R,0}$, and $\ell_0$ from the gradient mean, sample variance,
+and mean length of $n_0=32$ independent starting-policy batches. Set $R_1=\max(\tau,b_{R,0})$,
+$P_0=R_1/n_0$, and $b_{Q,0}=Q_1=0$.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{0pt}
+\bibitem{parshakova}
+T.~Parshakova, R.~M. Gower, and P.~Orenstein.
+\href{https://arxiv.org/abs/2610.24839}{Stochastic optimization methods through statistical whitening}.
+arXiv:2610.24839, 2026.
+
+\bibitem{catoni-mean}
+O.~Catoni.
+\href{https://arxiv.org/abs/1009.2048}{Challenging the empirical mean and empirical variance: a deviation study}.
+\emph{Annales de l'Institut Henri Poincar\'e, Probabilit\'es et Statistiques}, 2012.
+
+\bibitem{liu-rubin}
+C.~Liu and D.~B.~Rubin.
+\href{https://www3.stat.sinica.edu.tw/statistica/j5n1/j5n12/j5n12.htm}{ML estimation of the \(t\) distribution using EM and its extensions, ECM and ECME}.
+\emph{Statistica Sinica}, 1995.
+
+\bibitem{hult-tails}
+H.~Hult and G.~Samorodnitsky.
+\href{https://arxiv.org/abs/math/0702112}{Tail probabilities for infinite series of regularly varying random vectors}.
+\emph{Bernoulli}, 2008.
+
+\bibitem{boyd-kalman}
+S.~Boyd.
+\href{https://ee363.stanford.edu/archive/lectures/kf.pdf}{The Kalman filter}.
+EE363, Lecture 8, Stanford University, 2009.
+\end{thebibliography}
+\end{document}
